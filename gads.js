@@ -178,7 +178,7 @@ async function writeLog(sc, log) {
 async function logFileRows(client, rows) {
   const sc = storeConfig(client); if (!rows.length) return 0;
   const log = await readLog(sc); let n = 0; const at = new Date().toISOString();
-  rows.forEach(function (r) { if (r.order && !log.orders[r.order]) { log.orders[r.order] = { via: 'file', status: 'ok', kind: 'gclid', at }; n++; } });
+  rows.forEach(function (r) { if (r.order && !log.orders[r.order]) { log.orders[r.order] = { via: 'file', status: 'ok', kind: r.kind || 'gclid', at }; n++; } });
   if (n) await writeLog(sc, log);
   return n;
 }

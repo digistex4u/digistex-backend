@@ -213,12 +213,28 @@ function buildGadsCsv(pl, data){
     var rows=(data.conversions||[]).map(function(c){return [c.gclid, pl.conv, bare(c.time), c.value, c.currency, hashEmail(c.email), hashPhone(c.phone)];});
     return toCsv([params, head].concat(rows));
   }
-  var head=['Google Click ID','Conversion Name','Conversion Time','Conversion Value','Conversion Currency','Email'];
-  var rows=(data.conversions||[]).map(function(c){return [c.gclid, pl.conv, bare(c.time), c.value, c.currency, hashEmail(c.email)];});
-  return toCsv([params, head].concat(rows));
+  return ordersCsv(pl.conv, data.conversions);
+}
+// Order conversions for Google Ads scheduled uploads. Rows with a gclid carry email + phone too (enhanced
+// conversions); rows without one are "user-provided data only" and Google matches them on email/phone.
+// Order ID lets Google dedupe rows it sees again on the next daily fetch.
+function ordersCsv(conv, conversions){
+  var bare=function(t){return String(t).replace(/\s*[+-]\d\d:?\d\d$/,'');};
+  var head=['Google Click ID','Conversion Name','Conversion Time','Conversion Value','Conversion Currency','Email','Phone Number','Order ID'];
+  var rows=(conversions||[]).map(function(c){return [c.gclid||'', conv, bare(c.time), c.value, c.currency, hashEmail(c.email), hashPhone(c.phone), c.order||''];});
+  return toCsv([['Parameters:TimeZone=Asia/Kolkata'], head].concat(rows));
+}
+// First usable email and phone on an order (customer, billing, shipping), same sources as the API path.
+function contactsOf(o){
+  var cu=o.customer||{}, ba=o.billing_address||{}, sa=o.shipping_address||{};
+  return {
+    email: [o.email, o.contact_email, cu.email].find(function(e){return hashEmail(e);}) || '',
+    phone: [o.phone, cu.phone, ba.phone, sa.phone].find(function(p){return hashPhone(p);}) || ''
+  };
 }
 
-async function doPull(client, token, type, days) {
+async function doPull(client, token, type, days, opts) {
+  opts = opts || {};
   // Shared gclid resolver: use the native note-attribute gclid; only fall back to the CRM lookup
   // when missing, and bound the fallback work so a busy store can't time the function out.
   const started = Date.now();
@@ -261,12 +277,21 @@ async function doPull(client, token, type, days) {
     return await resolveGclid(S.gclidOf(o) || '', o.email || '', phone);
   });
   const rows = []; const conversions = [];
+  const sc = G.storeConfig(client);
   orders.forEach(function(o, i){
     const g = gclids[i] || '';
     rows.push([o.name||'', o.email||'', ist(o.created_at), o.total_price, o.currency, o.financial_status||'', g||'']);
-    if (g) conversions.push({ gclid:g, time:ist(o.created_at), value:o.total_price, currency:o.currency, email:o.email||'', order:o.name||'', created_at:o.created_at });
+    const ct = contactsOf(o);
+    if (!g) {
+      // No click ID: send on email/phone alone (Google's "user-provided data" import), unless the feed asks
+      // for gclid rows only. Test, cancelled, refunded and zero-value orders are left out of these rows.
+      if (opts.gclidOnly || !(ct.email || ct.phone)) return;
+      if (G.exclusionReason(o, sc, S.clickIdsOf(o))) return;
+    }
+    conversions.push({ gclid:g, kind: g ? 'gclid' : 'identifiers', time:ist(o.created_at), value:o.total_price, currency:o.currency, email:ct.email, phone:ct.phone, order:o.name||'', created_at:o.created_at });
   });
-  return { type, days, client: client.name, count: rows.length, columns, rows, gclidCount: conversions.length, conversions, lookupsUsed, truncated: (lookupsUsed>=MAX_LOOKUPS)||((Date.now()-started)>LOOKUP_DEADLINE_MS) };
+  const gclidCount = conversions.filter(function(c){return c.gclid;}).length;
+  return { type, days, client: client.name, count: rows.length, columns, rows, gclidCount, identifiersOnlyCount: conversions.length - gclidCount, conversions, lookupsUsed, truncated: (lookupsUsed>=MAX_LOOKUPS)||((Date.now()-started)>LOOKUP_DEADLINE_MS) };
 }
 
 http.createServer(async (req, res) => {
@@ -322,7 +347,8 @@ http.createServer(async (req, res) => {
       const client = cname ? cfg.clients.find(c => c.name === cname) : cfg.clients[0];
       if (!client) { res.writeHead(400); return res.end('no client configured'); }
       const token = await S.getAccessToken(client);
-      const data = await doPull(client, token, type, days);
+      // gclid_only=1 serves the old feed (click-ID rows only) for an action that isn't set up for user-provided data.
+      const data = await doPull(client, token, type, days, { gclidOnly: q.get('gclid_only') === '1' });
       if (type !== 'contacts') {
         // Store moved to the Google Ads API: the file only keeps serving orders from before the cutover,
         // so an order is never sent by both paths. Flip gadsUploadMode back to "file" to fall back fully.
@@ -339,8 +365,8 @@ http.createServer(async (req, res) => {
         head = ['Google Click ID', 'Conversion Name', 'Conversion Time', 'Conversion Value', 'Conversion Currency', 'Email', 'Phone Number'];
         rows = (data.conversions || []).map(function (c) { return [c.gclid, conv, bare(c.time), c.value, c.currency, hashEmail(c.email), hashPhone(c.phone)]; });
       } else {
-        head = ['Google Click ID', 'Conversion Name', 'Conversion Time', 'Conversion Value', 'Conversion Currency', 'Email'];
-        rows = (data.conversions || []).map(function (c) { return [c.gclid, conv, bare(c.time), c.value, c.currency, hashEmail(c.email)]; });
+        res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'cache-control': 'no-store, max-age=0' });
+        return res.end(ordersCsv(conv, data.conversions));
       }
       res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'cache-control': 'no-store, max-age=0' });
       return res.end(toCsv([params, head].concat(rows)));
@@ -383,7 +409,7 @@ http.createServer(async (req, res) => {
       if(!ADMIN || b.adminPassword!==ADMIN) return json(res,401,{error:'Wrong admin password.'});
       const p=b.pipeline; if(!p||!p.name) return json(res,400,{error:'pipeline.name required'});
       let list=(await readPipelines()).filter(function(x){return x.name!==p.name;});
-      list.push({ name:p.name, client:p.client, type:p.type||'orders', days:parseInt(p.days,10)||7, conv:p.conv||'CRM-PURCHASE', frequency:p.frequency||'off' });
+      list.push({ name:p.name, client:p.client, type:p.type||'orders', days:parseInt(p.days,10)||7, conv:p.conv||'CRM-PURCHASE', frequency:p.frequency||'off', gclidOnly:!!p.gclidOnly });
       await writePipelines(list);
       return json(res, 200, { ok:true, pipelines:list });
     }
@@ -420,7 +446,7 @@ http.createServer(async (req, res) => {
           const client=cfg.clients.find(c=>c.name===pl.client)||cfg.clients[0];
           if(!client){ results.push({ pipeline:pl.name, error:'no client' }); continue; }
           const token=await S.getAccessToken(client);
-          const data=await doPull(client, token, pl.type||'orders', parseInt(pl.days,10)||1);
+          const data=await doPull(client, token, pl.type||'orders', parseInt(pl.days,10)||1, { gclidOnly: !!pl.gclidOnly });
           if ((pl.type||'orders')!=='contacts') { const sc=G.storeConfig(client); if (sc.mode==='api') data.conversions=(data.conversions||[]).filter(function(c){ return sc.apiSince && new Date(c.created_at) < sc.apiSince; }); data.gclidCount=(data.conversions||[]).length; }
           const date=ist(now.toISOString()).slice(0,10);
           const csvText=buildGadsCsv(pl, data);
@@ -430,7 +456,7 @@ http.createServer(async (req, res) => {
           const count=isContacts?data.count:(data.gclidCount||0);
           const totalValue=isContacts?null:(data.conversions||[]).reduce(function(s,c){return s+(parseFloat(c.value)||0);},0);
           const currency=(data.conversions&&data.conversions[0]&&data.conversions[0].currency)||'INR';
-          const label=isContacts?'lead contacts':'conversions with gclid';
+          const label=isContacts?'lead contacts':'conversions (gclid or email/phone)';
           const valLine=isContacts?'':('<tr><td style="padding:4px 12px;color:#5b6472">Total value</td><td style="padding:4px 12px;font-weight:600">'+currency+' '+totalValue.toFixed(2)+'</td></tr>');
           const subject='['+pl.client+'] '+pl.name+' — '+count+' '+(isContacts?'leads':'conversions')+' ('+date+')';
           const htmlBody='<div style="font:14px/1.5 -apple-system,Segoe UI,Arial,sans-serif;color:#161b26">'+
