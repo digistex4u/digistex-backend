@@ -441,9 +441,11 @@ http.createServer(async (req, res) => {
       if (process.env.CRON_SECRET && (req.headers['authorization']||'') !== ('Bearer '+process.env.CRON_SECRET)) return json(res,401,{error:'unauthorized'});
       const now=new Date(); const pls=await readPipelines(); const results=[];
       for (const pl of pls) {
+        if(cfg.isOffboarded(pl.client)){ results.push({ pipeline:pl.name, skipped:'offboarded' }); continue; }
         if(!isDue(pl,now)){ results.push({ pipeline:pl.name, skipped:true }); continue; }
         try {
-          const client=cfg.clients.find(c=>c.name===pl.client)||cfg.clients[0];
+          // Never fall back to another store: that would send one brand's orders under another brand's name.
+          const client=pl.client?cfg.clients.find(c=>c.name===pl.client):cfg.clients[0];
           if(!client){ results.push({ pipeline:pl.name, error:'no client' }); continue; }
           const token=await S.getAccessToken(client);
           const data=await doPull(client, token, pl.type||'orders', parseInt(pl.days,10)||1, { gclidOnly: !!pl.gclidOnly });
